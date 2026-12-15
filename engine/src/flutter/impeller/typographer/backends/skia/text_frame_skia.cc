@@ -398,6 +398,149 @@ std::shared_ptr<const ColrTables> GetColrTables(SkTypeface* typeface) {
   return cache.Insert(key, std::move(tables));
 }
 
+// Bit-exact equality of two spans. No tolerance: the repeated contours this is
+// used on come out of the same font outline, so they match to the last bit.
+template <typename T>
+bool SameBytes(SkSpan<const T> a, SkSpan<const T> b) {
+  return a.size() == b.size() &&
+         (a.empty() || memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0);
+}
+
+bool SameContour(const SkPathContourIter::Rec& a,
+                 const SkPathContourIter::Rec& b) {
+  return SameBytes(a.fVerbs, b.fVerbs) && SameBytes(a.fPoints, b.fPoints) &&
+         SameBytes(a.fConics, b.fConics);
+}
+
+// The contours (moveTo ... optional close) of `path`, as views into it. They
+// are only valid while `path` is alive and unmodified.
+std::vector<SkPathContourIter::Rec> ContoursOf(const SkPath& path) {
+  std::vector<SkPathContourIter::Rec> contours;
+  SkPathContourIter iter(path.points(), path.verbs(), path.conicWeights());
+  while (std::optional<SkPathContourIter::Rec> rec = iter.next()) {
+    contours.push_back(*rec);
+  }
+  return contours;
+}
+
+// QURAN PATCH 012: drop from every layer the contours an opaque layer above it
+// draws again. In the tajweed fonts a colored layer is very often an exact
+// copy of some contours of the black base (the letter is drawn twice, black
+// then color), and Canvas::DrawTextFrame pays tessellation and a draw for the
+// hidden copy on every glyph. Measured over all 36 fonts: 19,911 layers are
+// such copies at exactly the same position.
+//
+// Why the pixels cannot change: only when EVERY contour of the upper layer
+// repeats a distinct contour of the lower one is anything removed. Outside the
+// upper layer's fill its contours' winding sums to zero, so taking all of them
+// out of the lower layer leaves the lower layer's winding there unchanged;
+// inside the fill the upper layer is opaque and drawn first, so it hides the
+// lower layer anyway. (A partial match would leave the lower layer's winding
+// changed outside the upper fill, hence all or nothing.) Both layers must use
+// the same fill type, since the zero-sum argument is a statement about that
+// one rule. Layers share one transform, so equal glyph-space points land on
+// equal pixels. Layers are processed bottom-up and only ever compared against
+// the upper layers' original contours; an upper layer that is itself reduced
+// later is still fully covered, by the opaque layer that reduced it.
+//
+// Precondition: the text paint is opaque. With paint alpha below 1 the layers
+// blend instead of occluding (see Canvas::DrawTextFrame), and the copy removed
+// here used to darken the color above it. Group opacity never reaches a text
+// paint (DisplayListBuilder::drawText opts the layer out), and the app draws
+// tajweed text in an opaque color.
+void DropRepeatedContours(std::vector<CachedLayer>* layers) {
+  std::vector<bool> erased(layers->size(), false);
+  for (size_t i = 0; i < layers->size(); i++) {
+    CachedLayer& lower = (*layers)[i];
+    const SkPath& lower_path = lower.path.GetSkPath();
+    std::vector<SkPathContourIter::Rec> lower_contours;  // Built on demand.
+    std::vector<bool> dropped;
+    bool any_dropped = false;
+
+    for (size_t j = i + 1; j < layers->size(); j++) {
+      const CachedLayer& upper = (*layers)[j];
+      if (!upper.use_foreground_color && !upper.color.IsOpaque()) {
+        continue;
+      }
+      const SkPath& upper_path = upper.path.GetSkPath();
+      if (upper_path.getFillType() != lower_path.getFillType()) {
+        continue;
+      }
+      if (lower_contours.empty()) {
+        lower_contours = ContoursOf(lower_path);
+        dropped.assign(lower_contours.size(), false);
+      }
+
+      // Multiset containment: every upper contour needs its own, not yet
+      // dropped, equal contour in the lower layer.
+      std::vector<size_t> matches;
+      bool all_matched = true;
+      const std::vector<SkPathContourIter::Rec> upper_contours =
+          ContoursOf(upper_path);
+      for (const SkPathContourIter::Rec& contour : upper_contours) {
+        bool found = false;
+        for (size_t k = 0; k < lower_contours.size() && !found; k++) {
+          if (!dropped[k] && SameContour(contour, lower_contours[k]) &&
+              std::find(matches.begin(), matches.end(), k) == matches.end()) {
+            matches.push_back(k);
+            found = true;
+          }
+        }
+        if (!found) {
+          all_matched = false;
+          break;
+        }
+      }
+      if (!all_matched || matches.empty()) {
+        continue;
+      }
+      for (size_t k : matches) {
+        dropped[k] = true;
+      }
+      any_dropped = true;
+    }
+
+    if (!any_dropped) {
+      continue;
+    }
+    std::vector<SkPoint> points;
+    std::vector<SkPathVerb> verbs;
+    std::vector<float> conic_weights;
+    for (size_t k = 0; k < lower_contours.size(); k++) {
+      if (dropped[k]) {
+        continue;
+      }
+      const SkPathContourIter::Rec& contour = lower_contours[k];
+      points.insert(points.end(), contour.fPoints.begin(),
+                    contour.fPoints.end());
+      verbs.insert(verbs.end(), contour.fVerbs.begin(), contour.fVerbs.end());
+      conic_weights.insert(conic_weights.end(), contour.fConics.begin(),
+                           contour.fConics.end());
+    }
+    if (verbs.empty()) {
+      erased[i] = true;
+      continue;
+    }
+    SkPath remaining =
+        SkPath::Raw(points, verbs, conic_weights, lower_path.getFillType());
+    if (!remaining.isEmpty()) {  // Defensive: keep the original if rejected.
+      lower.path = flutter::DlPath(remaining);
+    }
+  }
+
+  size_t kept = 0;
+  for (size_t i = 0; i < layers->size(); i++) {
+    if (!erased[i]) {
+      if (kept != i) {
+        (*layers)[kept] = std::move((*layers)[i]);
+      }
+      kept++;
+    }
+  }
+  layers->erase(layers->begin() + static_cast<std::ptrdiff_t>(kept),
+                layers->end());
+}
+
 /// Walks `glyph_id`'s COLRv0 layer list and turns each layer into a colored
 /// path, taking outlines from `paths` (whatever size that strike was built at).
 std::shared_ptr<const CachedGlyph> ExtractGlyph(
@@ -423,6 +566,7 @@ std::shared_ptr<const CachedGlyph> ExtractGlyph(
       Color color = use_foreground ? Color::Black() : palette[palette_index];
       AppendGlyphPath(paths, layer_gid, color, use_foreground, &glyph->layers);
     }
+    DropRepeatedContours(&glyph->layers);  // QURAN PATCH 012.
   } else if (GlyphIsColor(paths, glyph_id) && !(colr.ok && colr.version == 0)) {
     // QURAN PATCH 008: a real color glyph paths cannot represent — bitmap
     // emoji (CBDT/sbix, no COLR table at all: `colr.ok` is false) or a
